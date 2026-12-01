@@ -653,6 +653,61 @@ Function Add-AutoSchedule
     }
 }
 
+#internal: PUT of module/package import with retry on 429 (max number of parallel module imports reached)
+Function Invoke-AutoModuleImportRequest
+{
+    param
+    (
+        [Parameter(Mandatory)]
+        [string]$Uri,
+        [Parameter(Mandatory)]
+        [string]$Payload,
+        [Parameter(Mandatory)]
+        [hashtable]$Headers,
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [Parameter()]
+        [int]$MaxRetries = 6,
+        [Parameter()]
+        [int]$InitialRetryDelaySeconds = 15
+    )
+
+    $attempt = 0
+    $delay = $InitialRetryDelaySeconds
+    while ($true)
+    {
+        try {
+            write-verbose "Sending content to $Uri (attempt $($attempt + 1))"
+            return Invoke-RestMethod -Method Put `
+                -Uri $Uri `
+                -Body $Payload `
+                -ContentType 'application/json' `
+                -Headers $Headers `
+                -ErrorAction Stop
+        }
+        catch {
+            $statusCode = $null
+            if ($_.Exception.Response) {
+                $statusCode = [int]$_.Exception.Response.StatusCode
+            }
+            if (-not $statusCode -and $_.ErrorDetails.Message -match '"code"\s*:\s*429') {
+                $statusCode = 429
+            }
+
+            $attempt++
+            if ($statusCode -eq 429 -and $attempt -le $MaxRetries)
+            {
+                #no write-error here: with ErrorActionPreference = Stop (PowerShell3 task handler) it would terminate before retry
+                write-warning "Throttled (429) importing module '$Name'. Retry $attempt/$MaxRetries after $delay sec."
+                Start-Sleep -Seconds $delay
+                $delay = [Math]::Min($delay * 2, 120)   # exponential backoff, capped
+                continue
+            }
+            throw
+        }
+    }
+}
+
 #default for 7.6
 Function Add-AutoPackage
 {
@@ -693,59 +748,19 @@ Function Add-AutoPackage
         } |  ConvertTo-Json
         write-verbose $payload
 
-        $attempt = 0
-        $delay = $InitialRetryDelaySeconds
+        $rslt = Invoke-AutoModuleImportRequest -Uri $uri -Payload $payload -Headers $headers -Name $Name `
+            -MaxRetries $MaxRetries -InitialRetryDelaySeconds $InitialRetryDelaySeconds
 
-        while ($true)
+        if($WaitForCompletion)
         {
-            try {
-                write-verbose "Sending content to $Uri (attempt $($attempt + 1))"
-
-                $rslt = Invoke-RestMethod -Method Put `
-                    -Uri $Uri `
-                    -Body $payload `
-                    -ContentType 'application/json' `
-                    -Headers $headers `
-                    -ErrorAction Stop
-
-                if($WaitForCompletion)
-                {
-                    do
-                    {
-                        write-Verbose 'Waiting for importing of the module'
-                        Start-Sleep -Seconds 5
-                        $rslt = Get-AutoPackage -Name $Name -RuntimeEnvironment $RuntimeEnvironment
-                        $rslt
-                    }while($rslt.properties.provisioningState -in @('Creating','RunningImportModuleRunbook'))
-                }
-
-                $rslt
-                return
-            }
-            catch {
-                write-error $_
-
-                $statusCode = $null
-                if ($_.Exception.Response) {
-                    $statusCode = [int]$_.Exception.Response.StatusCode
-                }
-                # PowerShellGet/PS7 style: status may also be nested differently, fallback check on message
-                if (-not $statusCode -and $_.ErrorDetails.Message -match '"code"\s*:\s*429') {
-                    $statusCode = 429
-                }
-
-                $attempt++
-                if ($statusCode -eq 429 -and $attempt -le $MaxRetries)
-                {
-                    write-warning "Throttled (429) importing module '$Name'. Retry $attempt/$MaxRetries after $delay sec."
-                    Start-Sleep -Seconds $delay
-                    $delay = $delay * 2   # exponential backoff
-                    continue
-                }
-
-                throw
-            }
+            do
+            {
+                write-Verbose 'Waiting for importing of the module'
+                Start-Sleep -Seconds 5
+                $rslt = Get-AutoPackage -Name $Name -RuntimeEnvironment $RuntimeEnvironment
+            }while($rslt.properties.provisioningState -in @('Creating','RunningImportModuleRunbook'))
         }
+        $rslt
     }
 }
 
@@ -787,12 +802,7 @@ Function Add-AutoModule
             } |  ConvertTo-Json
             write-verbose $payload
 
-            $rslt = Invoke-RestMethod -Method Put `
-            -Uri $Uri `
-            -Body $payload `
-            -ContentType 'application/json' `
-            -Headers $headers `
-            -ErrorAction Stop
+            $rslt = Invoke-AutoModuleImportRequest -Uri $uri -Payload $payload -Headers $headers -Name $Name
             if($WaitForCompletion)
             {
                 write-Verbose 'Waiting for importing of the module'
@@ -843,12 +853,7 @@ Function Add-AutoPowershell7Module
             } |  ConvertTo-Json
             write-verbose $payload
 
-            $rslt = Invoke-RestMethod -Method Put `
-            -Uri $Uri `
-            -Body $payload `
-            -ContentType 'application/json' `
-            -Headers $headers `
-            -ErrorAction Stop
+            $rslt = Invoke-AutoModuleImportRequest -Uri $uri -Payload $payload -Headers $headers -Name $Name
             if($WaitForCompletion)
             {
                 do
